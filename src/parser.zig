@@ -294,6 +294,30 @@ pub const Parser = struct {
 
     fn parseKeyPath(self: *Parser, alloc: Allocator, path: *std.ArrayList([]const u8)) !void {
         while (true) {
+            // Handle float tokens like "1.2" as dotted keys "1"."2"
+            if (self.current.tag == .float) {
+                const text = self.current.slice(self.input);
+                // Check if it contains a dot (not inf/nan)
+                if (std.mem.indexOf(u8, text, ".")) |dot_pos| {
+                    // Split into parts
+                    try path.append(alloc, try alloc.dupe(u8, text[0..dot_pos]));
+                    var rest = text[dot_pos + 1 ..];
+                    // Handle multiple dots (like 1.2.3)
+                    while (std.mem.indexOf(u8, rest, ".")) |next_dot| {
+                        try path.append(alloc, try alloc.dupe(u8, rest[0..next_dot]));
+                        rest = rest[next_dot + 1 ..];
+                    }
+                    try path.append(alloc, try alloc.dupe(u8, rest));
+                    self.current = try self.nextToken();
+                    // Check if there's more path
+                    if (self.current.tag == .dot) {
+                        self.current = try self.nextToken();
+                        continue;
+                    }
+                    return;
+                }
+            }
+
             const key = try self.parseKey(alloc);
             try path.append(alloc, key);
 
@@ -595,12 +619,14 @@ pub const Parser = struct {
 
             // Handle dotted keys in inline table
             if (path.items.len > 1) {
-                // Create nested tables
+                // Create nested tables starting from the second key
+                // For "a.b = 1", path is ["a", "b"], we want a -> {b -> 1}
                 var current_table = try val.createTable(alloc);
                 current_table.table.is_inline = true;
                 var target = current_table;
 
-                for (path.items[0 .. path.items.len - 1]) |key| {
+                // Start from index 1, not 0 - the first key becomes the root key
+                for (path.items[1 .. path.items.len - 1]) |key| {
                     const nested = try val.createTable(alloc);
                     nested.table.is_inline = true;
                     try val.tableSet(alloc, target, key, nested);

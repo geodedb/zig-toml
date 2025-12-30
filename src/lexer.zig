@@ -334,7 +334,8 @@ pub const Lexer = struct {
         const start_pos = self.pos;
 
         // Consume sign if present
-        if (self.peek() == '+' or self.peek() == '-') {
+        const has_sign = self.peek() == '+' or self.peek() == '-';
+        if (has_sign) {
             self.advance();
         }
 
@@ -346,6 +347,19 @@ pub const Lexer = struct {
             }
             return Token{
                 .tag = .float,
+                .start = start,
+                .end = self.pos.byte_index,
+                .pos = start_pos,
+            };
+        }
+
+        // If sign is followed by a non-digit letter, this is a bare key like "-key"
+        if (has_sign and !isDigit(self.peek()) and isBareKeyChar(self.peek())) {
+            while (self.pos.byte_index < self.input.len and isBareKeyChar(self.peek())) {
+                self.advance();
+            }
+            return Token{
+                .tag = .bare_key,
                 .start = start,
                 .end = self.pos.byte_index,
                 .pos = start_pos,
@@ -429,6 +443,24 @@ pub const Lexer = struct {
                 break;
             } else {
                 break;
+            }
+        }
+
+        // Check if there are more bare key chars (letters) following
+        // If so, this is a bare key like "1key", not a number
+        if (self.pos.byte_index < self.input.len and !has_base_prefix) {
+            const c = self.peek();
+            if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')) {
+                // Consume rest as bare key
+                while (self.pos.byte_index < self.input.len and isBareKeyChar(self.peek())) {
+                    self.advance();
+                }
+                return Token{
+                    .tag = .bare_key,
+                    .start = start,
+                    .end = self.pos.byte_index,
+                    .pos = start_pos,
+                };
             }
         }
 
