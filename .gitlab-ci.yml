@@ -1,54 +1,72 @@
-stages:
-  - test
-  - build
-  - secret-detection
+# TOML Parser Library CI/CD Pipeline
+#
+# Uses DevNW CI Catalog components for reusable build, test, and format jobs.
 
 variables:
-  ZIG_VERSION: "0.15.1"
+  ZIG_VERSION: "0.15.2"
+  SECRET_DETECTION_ENABLED: 'true'
 
-.zig-setup: &zig-setup
-  image: alpine:latest
-  before_script:
-    - apk add --no-cache curl xz
-    - curl -L "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" | tar -xJ
-    - export PATH="$PWD/zig-linux-x86_64-${ZIG_VERSION}:$PATH"
-    - zig version
+stages:
+  - build
+  - test
+  - secret-detection
 
-test:
-  <<: *zig-setup
-  stage: test
-  script:
-    - zig build test --summary all
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-
-test-release:
-  <<: *zig-setup
-  stage: test
-  script:
-    - zig build test -Doptimize=ReleaseSafe --summary all
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-
-build:
-  <<: *zig-setup
-  stage: build
-  script:
-    - zig build
-  artifacts:
-    paths:
-      - zig-out/
-    expire_in: 1 week
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+# =============================================================================
+# CI Catalog Components
+# =============================================================================
 
 include:
+  # CI Catalog Zig components
+  - component: gitlab.com/devnw/ci-catalog/zig-build@main
+    inputs:
+      stage: build
+      zig_version: '0.15.2'
+  - component: gitlab.com/devnw/ci-catalog/zig-test@main
+    inputs:
+      stage: test
+      zig_version: '0.15.2'
+  - component: gitlab.com/devnw/ci-catalog/zig-format@main
+    inputs:
+      stage: test
+      zig_version: '0.15.2'
+      paths: 'src/ build.zig'
+  # GitLab Security templates
   - template: Security/SAST.gitlab-ci.yml
   - template: Security/Secret-Detection.gitlab-ci.yml
 
-variables:
-  SECRET_DETECTION_ENABLED: 'true'
+# =============================================================================
+# Additional Test Jobs
+# =============================================================================
+
+# ReleaseSafe optimization test
+test-release-safe:
+  stage: test
+  image: ubuntu:24.04
+  tags:
+    - saas-linux-medium-amd64
+  cache:
+    key: linux-zig-${ZIG_VERSION}
+    paths:
+      - zig-${ZIG_VERSION}/
+  before_script:
+    - apt-get update && apt-get install -y curl xz-utils
+    - |
+      if [ ! -f "zig-${ZIG_VERSION}/zig" ]; then
+        curl -L "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" | tar -xJ
+        mv "zig-x86_64-linux-${ZIG_VERSION}" "zig-${ZIG_VERSION}"
+      fi
+    - export PATH="$PWD/zig-${ZIG_VERSION}:$PATH"
+  script:
+    - export PATH="$PWD/zig-${ZIG_VERSION}:$PATH"
+    - zig build test -Doptimize=ReleaseSafe --summary all
+  needs:
+    - zig-build-0.15.2
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# Security scanning
+sast:
+  stage: test
 
 secret_detection:
   stage: secret-detection
