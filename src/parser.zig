@@ -179,8 +179,17 @@ pub const Parser = struct {
                             self.parse_error = err.makeError(.KeyRedefinesNonTable, pos, "key is not a table");
                             return error.ParseFailed;
                         }
+                        if (existing.table.is_inline) {
+                            self.parse_error = err.makeError(.TableRedefined, pos, "cannot redefine inline table");
+                            return error.ParseFailed;
+                        }
                         if (existing.table.defined_explicitly and !existing.table.is_array_of_tables) {
                             self.parse_error = err.makeError(.TableRedefined, pos, "table already defined");
+                            return error.ParseFailed;
+                        }
+                        // Cannot explicitly define a table that was created via dotted keys
+                        if (existing.table.defined_by_dotted_key) {
+                            self.parse_error = err.makeError(.TableRedefined, pos, "cannot redefine table created via dotted keys");
                             return error.ParseFailed;
                         }
                         existing.table.defined_explicitly = true;
@@ -194,8 +203,18 @@ pub const Parser = struct {
                             self.parse_error = err.makeError(.UnexpectedToken, pos, "empty array in path");
                             return error.ParseFailed;
                         }
+                        // Cannot extend tables within static arrays
+                        if (existing.array.is_static) {
+                            self.parse_error = err.makeError(.TableRedefined, pos, "cannot extend tables in static array");
+                            return error.ParseFailed;
+                        }
                         current = existing.array.items[existing.array.items.len - 1];
                     } else if (existing.* == .table) {
+                        // Cannot extend inline tables
+                        if (existing.table.is_inline) {
+                            self.parse_error = err.makeError(.TableRedefined, pos, "cannot extend inline table");
+                            return error.ParseFailed;
+                        }
                         current = existing;
                     } else {
                         self.parse_error = err.makeError(.KeyRedefinesNonTable, pos, "intermediate key is not a table");
@@ -272,9 +291,15 @@ pub const Parser = struct {
                     self.parse_error = err.makeError(.TableRedefined, self.current.pos, "cannot extend inline table");
                     return error.ParseFailed;
                 }
+                // Cannot use dotted keys to add to an explicitly defined table
+                if (existing.table.defined_explicitly) {
+                    self.parse_error = err.makeError(.TableRedefined, self.current.pos, "cannot add to explicitly defined table using dotted keys");
+                    return error.ParseFailed;
+                }
                 target = existing;
             } else {
                 const new_table = try val.createTable(alloc);
+                new_table.table.defined_by_dotted_key = true;
                 try val.tableSet(alloc, target, key, new_table);
                 target = new_table;
             }
@@ -640,8 +665,16 @@ pub const Parser = struct {
                 var found = false;
                 for (entries.items) |*entry| {
                     if (std.mem.eql(u8, entry.key, root_key)) {
-                        // Merge tables
-                        try mergeTables(alloc, entry.value, current_table);
+                        // Cannot extend an inline table that was defined with { ... } syntax
+                        if (entry.value.* == .table and entry.value.table.is_closed_inline) {
+                            self.parse_error = err.makeError(.TableRedefined, self.current.pos, "cannot extend inline table with dotted key");
+                            return error.ParseFailed;
+                        }
+                        // Merge tables - fails if either side is not a table
+                        mergeTables(alloc, entry.value, current_table) catch {
+                            self.parse_error = err.makeError(.DuplicateKey, self.current.pos, "cannot overwrite key with dotted key");
+                            return error.ParseFailed;
+                        };
                         found = true;
                         break;
                     }
@@ -686,6 +719,10 @@ pub const Parser = struct {
                     self.parse_error = err.makeError(.InlineTableTrailingCommaNotAllowed, start_pos, "trailing comma not allowed in inline tables in TOML v1.0");
                     return error.ParseFailed;
                 }
+            } else if (self.current.tag != .right_brace) {
+                // No comma and not closing brace - error
+                self.parse_error = err.makeError(.UnexpectedToken, self.current.pos, "expected ',' or '}' in inline table");
+                return error.ParseFailed;
             }
         }
 
@@ -695,16 +732,23 @@ pub const Parser = struct {
         }
         self.current = try self.nextToken();
 
-        return Value{ .table = .{ .entries = try entries.toOwnedSlice(alloc), .is_inline = true } };
+        return Value{ .table = .{ .entries = try entries.toOwnedSlice(alloc), .is_inline = true, .is_closed_inline = true } };
     }
 
-    fn mergeTables(alloc: Allocator, target: *Value, source: *Value) !void {
-        if (target.* != .table or source.* != .table) return;
+    fn mergeTables(alloc: Allocator, target: *Value, source: *Value) error{ParseFailed, OutOfMemory}!void {
+        // Both must be tables
+        if (target.* != .table or source.* != .table) {
+            return error.ParseFailed;
+        }
 
         for (source.table.entries) |src_entry| {
             var found = false;
             for (target.table.entries) |*tgt_entry| {
                 if (std.mem.eql(u8, tgt_entry.key, src_entry.key)) {
+                    // Both values must be tables to merge
+                    if (tgt_entry.value.* != .table or src_entry.value.* != .table) {
+                        return error.ParseFailed;
+                    }
                     try mergeTables(alloc, tgt_entry.value, src_entry.value);
                     found = true;
                     break;
@@ -723,12 +767,14 @@ pub const Parser = struct {
     }
 
     fn skipToNewline(self: *Parser) !void {
-        while (self.current.tag != .newline and self.current.tag != .eof) {
-            if (self.current.tag == .comment) {
-                self.current = try self.nextToken();
-            } else {
-                break;
-            }
+        // Skip any comments
+        while (self.current.tag == .comment) {
+            self.current = try self.nextToken();
+        }
+        // Must be at newline or EOF after key=value
+        if (self.current.tag != .newline and self.current.tag != .eof) {
+            self.parse_error = err.makeError(.UnexpectedToken, self.current.pos, "expected newline after key=value");
+            return error.ParseFailed;
         }
         if (self.current.tag == .newline) {
             self.current = try self.nextToken();
@@ -935,6 +981,9 @@ pub const Parser = struct {
     }
 
     fn parseInteger(self: *Parser, raw: []const u8) !i64 {
+        // Validate integer format
+        try self.validateIntegerFormat(raw);
+
         // Remove underscores
         var clean: [64]u8 = undefined;
         var clean_len: usize = 0;
@@ -995,12 +1044,88 @@ pub const Parser = struct {
         }
     }
 
+    fn validateIntegerFormat(self: *Parser, raw: []const u8) !void {
+        if (raw.len == 0) {
+            self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "empty integer");
+            return error.ParseFailed;
+        }
+
+        var i: usize = 0;
+
+        // Check for sign
+        const has_sign = raw[0] == '+' or raw[0] == '-';
+        if (has_sign) {
+            i = 1;
+            if (i >= raw.len) {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "integer sign with no digits");
+                return error.ParseFailed;
+            }
+            // Check for double sign
+            if (raw[i] == '+' or raw[i] == '-') {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "double sign not allowed");
+                return error.ParseFailed;
+            }
+        }
+
+        // Check for base prefix (0x, 0o, 0b)
+        var is_prefixed = false;
+        if (raw.len > i + 1 and raw[i] == '0') {
+            const next = raw[i + 1];
+            if (next == 'x' or next == 'o' or next == 'b') {
+                // Prefixed integers cannot have a sign
+                if (has_sign) {
+                    self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "sign not allowed with hex/oct/bin prefix");
+                    return error.ParseFailed;
+                }
+                is_prefixed = true;
+                i += 2;
+            }
+        }
+
+        // Check for leading zeros in decimal integers (including 0_0)
+        if (!is_prefixed and raw.len > i + 1 and raw[i] == '0') {
+            // "0" by itself is fine, but "01", "00", "0_0" etc are not
+            // Check if there's any digit after the leading zero (ignoring underscores)
+            var j = i + 1;
+            while (j < raw.len and raw[j] == '_') {
+                j += 1;
+            }
+            if (j < raw.len and raw[j] >= '0' and raw[j] <= '9') {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "leading zeros not allowed");
+                return error.ParseFailed;
+            }
+        }
+
+        // Validate underscore placement
+        if (i < raw.len and raw[i] == '_') {
+            self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "leading underscore not allowed");
+            return error.ParseFailed;
+        }
+        if (raw[raw.len - 1] == '_') {
+            self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "trailing underscore not allowed");
+            return error.ParseFailed;
+        }
+
+        // Check for double underscores
+        var prev: u8 = 0;
+        for (raw[i..]) |c| {
+            if (c == '_' and prev == '_') {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "double underscore not allowed");
+                return error.ParseFailed;
+            }
+            prev = c;
+        }
+    }
+
     fn parseFloat(self: *Parser, raw: []const u8) !f64 {
         // Handle special values
         if (std.mem.eql(u8, raw, "inf") or std.mem.eql(u8, raw, "+inf")) return std.math.inf(f64);
         if (std.mem.eql(u8, raw, "-inf")) return -std.math.inf(f64);
         if (std.mem.eql(u8, raw, "nan") or std.mem.eql(u8, raw, "+nan")) return std.math.nan(f64);
         if (std.mem.eql(u8, raw, "-nan")) return -std.math.nan(f64);
+
+        // Validate float format
+        try self.validateFloatFormat(raw);
 
         // Remove underscores
         var clean: [128]u8 = undefined;
@@ -1021,6 +1146,109 @@ pub const Parser = struct {
             self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "invalid float");
             return error.ParseFailed;
         };
+    }
+
+    fn validateFloatFormat(self: *Parser, raw: []const u8) !void {
+        if (raw.len == 0) {
+            self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "empty float");
+            return error.ParseFailed;
+        }
+
+        var i: usize = 0;
+
+        // Check for sign
+        if (raw[0] == '+' or raw[0] == '-') {
+            i = 1;
+            if (i >= raw.len) {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "float sign with no digits");
+                return error.ParseFailed;
+            }
+            // Underscore not allowed immediately after sign
+            if (raw[i] == '_') {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "underscore not allowed after sign");
+                return error.ParseFailed;
+            }
+        }
+
+        // Check for leading zeros (not allowed except for 0.xxx)
+        if (raw.len > i + 1 and raw[i] == '0') {
+            const next = raw[i + 1];
+            if (next >= '0' and next <= '9') {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "leading zeros not allowed in float");
+                return error.ParseFailed;
+            }
+        }
+
+        // Check for leading decimal point (.5 is invalid, must be 0.5)
+        if (raw[i] == '.') {
+            self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "leading decimal point not allowed");
+            return error.ParseFailed;
+        }
+
+        // Find decimal point and exponent positions
+        var dot_pos: ?usize = null;
+        var exp_pos: ?usize = null;
+
+        for (raw[i..], i..) |c, idx| {
+            if (c == '.' and dot_pos == null) {
+                dot_pos = idx;
+            } else if ((c == 'e' or c == 'E') and exp_pos == null) {
+                exp_pos = idx;
+            }
+        }
+
+        // Check for trailing decimal point (5. is invalid, must be 5.0)
+        if (dot_pos) |dp| {
+            // Check if decimal point is at end or followed by exponent
+            if (dp + 1 >= raw.len or raw[dp + 1] == 'e' or raw[dp + 1] == 'E') {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "trailing decimal point not allowed");
+                return error.ParseFailed;
+            }
+            // Check for underscore before or after decimal point
+            if (dp > 0 and raw[dp - 1] == '_') {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "underscore before decimal point not allowed");
+                return error.ParseFailed;
+            }
+            if (dp + 1 < raw.len and raw[dp + 1] == '_') {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "underscore after decimal point not allowed");
+                return error.ParseFailed;
+            }
+        }
+
+        // Validate exponent if present
+        if (exp_pos) |ep| {
+            // Check for underscore before exponent
+            if (ep > 0 and raw[ep - 1] == '_') {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "underscore before exponent not allowed");
+                return error.ParseFailed;
+            }
+            // Check exponent has digits after sign
+            var exp_digit_start = ep + 1;
+            if (exp_digit_start < raw.len and (raw[exp_digit_start] == '+' or raw[exp_digit_start] == '-')) {
+                exp_digit_start += 1;
+            }
+            // Check for underscore after exponent sign
+            if (exp_digit_start < raw.len and raw[exp_digit_start] == '_') {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "underscore not allowed at start of exponent");
+                return error.ParseFailed;
+            }
+        }
+
+        // Check for trailing underscore
+        if (raw[raw.len - 1] == '_') {
+            self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "trailing underscore not allowed");
+            return error.ParseFailed;
+        }
+
+        // Check for double underscores
+        var prev: u8 = 0;
+        for (raw) |c| {
+            if (c == '_' and prev == '_') {
+                self.parse_error = err.makeError(.InvalidNumber, self.current.pos, "double underscore not allowed");
+                return error.ParseFailed;
+            }
+            prev = c;
+        }
     }
 
     fn parseDateTime(self: *Parser, raw: []const u8) !val.DateTime {
@@ -1071,14 +1299,24 @@ pub const Parser = struct {
             self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid minute");
             return error.ParseFailed;
         };
-        i += 3; // skip MM:
-
-        // Second
-        dt.second = std.fmt.parseInt(u8, raw[i .. i + 2], 10) catch {
-            self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid second");
-            return error.ParseFailed;
-        };
         i += 2;
+
+        // Second (may be omitted in v1.1)
+        if (i < raw.len and raw[i] == ':') {
+            i += 1; // skip :
+            dt.second = std.fmt.parseInt(u8, raw[i .. i + 2], 10) catch {
+                self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid second");
+                return error.ParseFailed;
+            };
+            i += 2;
+        } else {
+            // Seconds omitted - check version
+            if (self.options.version == .v1_0_0) {
+                self.parse_error = err.makeError(.LocalTimeSecondsOmittedNotAllowed, self.current.pos, "seconds required in datetime for TOML v1.0");
+                return error.ParseFailed;
+            }
+            dt.second = 0;
+        }
 
         // Fractional seconds
         if (i < raw.len and raw[i] == '.') {
@@ -1110,8 +1348,23 @@ pub const Parser = struct {
                 const hours = std.fmt.parseInt(i16, raw[i .. i + 2], 10) catch 0;
                 i += 3; // skip HH:
                 const mins = std.fmt.parseInt(i16, raw[i .. i + 2], 10) catch 0;
+                // Validate offset
+                if (!isValidOffset(hours, mins)) {
+                    self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid timezone offset");
+                    return error.ParseFailed;
+                }
                 dt.offset_minutes = sign * (hours * 60 + mins);
             }
+        }
+
+        // Validate date and time
+        if (!isValidDate(dt.year, dt.month, dt.day)) {
+            self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid date value");
+            return error.ParseFailed;
+        }
+        if (!isValidTime(dt.hour, dt.minute, dt.second)) {
+            self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid time value");
+            return error.ParseFailed;
         }
 
         return dt;
@@ -1189,10 +1442,26 @@ pub const Parser = struct {
             dt.nanosecond = frac;
         }
 
+        // Validate date and time
+        if (!isValidDate(dt.year, dt.month, dt.day)) {
+            self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid date value");
+            return error.ParseFailed;
+        }
+        if (!isValidTime(dt.hour, dt.minute, dt.second)) {
+            self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid time value");
+            return error.ParseFailed;
+        }
+
         return dt;
     }
 
     fn parseDateLocal(self: *Parser, raw: []const u8) !val.DateLocal {
+        // Validate length: YYYY-MM-DD is exactly 10 characters
+        if (raw.len != 10) {
+            self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid date format");
+            return error.ParseFailed;
+        }
+
         var dt = val.DateLocal{
             .year = 0,
             .month = 0,
@@ -1214,10 +1483,22 @@ pub const Parser = struct {
             return error.ParseFailed;
         };
 
+        // Validate date
+        if (!isValidDate(dt.year, dt.month, dt.day)) {
+            self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid date value");
+            return error.ParseFailed;
+        }
+
         return dt;
     }
 
     fn parseTimeLocal(self: *Parser, raw: []const u8) !val.TimeLocal {
+        // Minimum length is 5 for HH:MM
+        if (raw.len < 5) {
+            self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid time format");
+            return error.ParseFailed;
+        }
+
         var t = val.TimeLocal{
             .hour = 0,
             .minute = 0,
@@ -1242,6 +1523,11 @@ pub const Parser = struct {
         // Second (may be omitted in v1.1)
         if (i < raw.len and raw[i] == ':') {
             i += 1;
+            // Need at least 2 more characters for seconds
+            if (i + 2 > raw.len) {
+                self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid time format");
+                return error.ParseFailed;
+            }
             t.second = std.fmt.parseInt(u8, raw[i .. i + 2], 10) catch {
                 self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid second");
                 return error.ParseFailed;
@@ -1276,7 +1562,40 @@ pub const Parser = struct {
             t.nanosecond = frac;
         }
 
+        // Validate time
+        if (!isValidTime(t.hour, t.minute, t.second)) {
+            self.parse_error = err.makeError(.InvalidDateTime, self.current.pos, "invalid time value");
+            return error.ParseFailed;
+        }
+
         return t;
+    }
+
+    fn isLeapYear(year: u16) bool {
+        return (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0);
+    }
+
+    fn daysInMonth(year: u16, month: u8) u8 {
+        const days = [_]u8{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+        if (month < 1 or month > 12) return 0;
+        if (month == 2 and isLeapYear(year)) return 29;
+        return days[month - 1];
+    }
+
+    fn isValidDate(year: u16, month: u8, day: u8) bool {
+        if (month < 1 or month > 12) return false;
+        if (day < 1) return false;
+        return day <= daysInMonth(year, month);
+    }
+
+    fn isValidTime(hour: u8, minute: u8, second: u8) bool {
+        return hour <= 23 and minute <= 59 and second <= 59;
+    }
+
+    fn isValidOffset(offset_hour: i16, offset_minute: i16) bool {
+        // Offset hours -23 to +23, minutes 0-59
+        const abs_hour = if (offset_hour < 0) -offset_hour else offset_hour;
+        return abs_hour <= 23 and offset_minute >= 0 and offset_minute <= 59;
     }
 
     fn nextToken(self: *Parser) !Token {

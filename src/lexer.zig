@@ -42,6 +42,7 @@ pub const TokenTag = enum {
     comment,
     double_bracket_open, // [[
     double_bracket_close, // ]]
+    invalid, // Invalid token (e.g., malformed datetime)
 };
 
 pub const Token = struct {
@@ -435,6 +436,7 @@ pub const Lexer = struct {
         var has_underscore = false;
         var has_exp = false;
         var has_base_prefix = false;
+        var has_datetime_sep = false;
 
         // Check for 0x, 0o, 0b prefix
         if (self.peek() == '0') {
@@ -494,8 +496,15 @@ pub const Lexer = struct {
                 self.advance();
             } else if (c == 'T' or c == 't' or c == ' ') {
                 // Date-time separator - only valid after YYYY-MM-DD (at least 8 digits)
+                // Only consume if followed by a digit (start of time)
                 if (has_dash and digit_count >= 8) {
-                    self.advance();
+                    const next_ch = self.lookAhead(1);
+                    if (isDigit(next_ch)) {
+                        has_datetime_sep = true;
+                        self.advance();
+                    } else {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -528,7 +537,10 @@ pub const Lexer = struct {
         const text = self.input[start..self.pos.byte_index];
 
         // Determine token type based on content
-        const tag: TokenTag = if (has_dash and has_colon)
+        // If we consumed a datetime separator (T) but no time (colon), it's invalid
+        const tag: TokenTag = if (has_datetime_sep and !has_colon)
+            .invalid // Date with T but no time part
+        else if (has_dash and has_colon)
             if (containsTimezone(text)) .datetime else .datetime_local
         else if (has_dash and !has_colon and !has_exp)
             .date_local

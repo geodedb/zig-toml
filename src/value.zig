@@ -153,6 +153,8 @@ pub const Value = union(ValueTag) {
         is_inline: bool = false,
         is_array_of_tables: bool = false,
         defined_explicitly: bool = false,
+        defined_by_dotted_key: bool = false, // created implicitly via dotted key in key=value
+        is_closed_inline: bool = false, // true for inline tables from { ... } syntax (cannot be extended)
     };
 
     pub const Array = struct {
