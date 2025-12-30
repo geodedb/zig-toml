@@ -10,6 +10,7 @@ stages:
   - build
   - test
   - secret-detection
+  - deploy
 
 # =============================================================================
 # CI Catalog Components
@@ -30,6 +31,11 @@ include:
       stage: test
       zig_version: '0.15.2'
       paths: 'src/ build.zig'
+  - component: gitlab.com/devnw/ci-catalog/zig-package@main
+    inputs:
+      stage: deploy
+      zig_version: '0.15.2'
+      package_name: 'toml'
   # GitLab Security templates
   - template: Security/SAST.gitlab-ci.yml
   - template: Security/Secret-Detection.gitlab-ci.yml
