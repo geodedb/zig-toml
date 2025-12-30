@@ -71,7 +71,7 @@ pub const Lexer = struct {
     }
 
     pub fn next(self: *Lexer) !Token {
-        self.skipWhitespace();
+        try self.skipWhitespace();
 
         if (self.pos.byte_index >= self.input.len) {
             return Token{
@@ -87,10 +87,10 @@ pub const Lexer = struct {
 
         // Comment
         if (c == '#') {
-            return self.lexComment();
+            return try self.lexComment();
         }
 
-        // Newline
+        // Newline (LF or CR+LF)
         if (c == '\n') {
             self.advance();
             return Token{
@@ -99,6 +99,21 @@ pub const Lexer = struct {
                 .end = self.pos.byte_index,
                 .pos = start_pos,
             };
+        }
+        if (c == '\r') {
+            if (self.lookAhead(1) == '\n') {
+                self.advance(); // CR
+                self.advance(); // LF
+                return Token{
+                    .tag = .newline,
+                    .start = start_pos.byte_index,
+                    .end = self.pos.byte_index,
+                    .pos = start_pos,
+                };
+            } else {
+                self.parse_error = err.makeError(.BareCarriageReturn, start_pos, "bare carriage return not allowed");
+                return error.ParseFailed;
+            }
         }
 
         // Structural tokens
@@ -167,10 +182,25 @@ pub const Lexer = struct {
         return error.ParseFailed;
     }
 
-    fn lexComment(self: *Lexer) Token {
+    fn lexComment(self: *Lexer) !Token {
         const start = self.pos.byte_index;
         const start_pos = self.pos;
-        while (self.pos.byte_index < self.input.len and self.peek() != '\n') {
+        while (self.pos.byte_index < self.input.len) {
+            const c = self.peek();
+            // Check for newline (LF or CR+LF ends comment)
+            if (c == '\n') break;
+            if (c == '\r') {
+                // CR+LF is a valid line ending
+                if (self.lookAhead(1) == '\n') break;
+                // Bare CR is not allowed
+                self.parse_error = err.makeError(.BareCarriageReturn, self.pos, "bare carriage return not allowed in comment");
+                return error.ParseFailed;
+            }
+            // Check for control characters (not allowed in comments except TAB)
+            if (isControlCharInComment(c)) {
+                self.parse_error = err.makeError(.InvalidControlCharacter, self.pos, "control character not allowed in comment");
+                return error.ParseFailed;
+            }
             self.advance();
         }
         return Token{
@@ -204,6 +234,9 @@ pub const Lexer = struct {
                 }
             } else if (c == '\n') {
                 self.parse_error = err.makeError(.UnterminatedString, start_pos, "newline in basic string");
+                return error.ParseFailed;
+            } else if (isControlCharInBasicString(c)) {
+                self.parse_error = err.makeError(.InvalidControlCharacter, self.pos, "control character must be escaped in basic string");
                 return error.ParseFailed;
             } else {
                 self.advance();
@@ -253,6 +286,17 @@ pub const Lexer = struct {
                 if (self.pos.byte_index < self.input.len) {
                     self.advance();
                 }
+            } else if (c == '\r') {
+                // Check for bare CR (CR not followed by LF)
+                if (self.lookAhead(1) != '\n') {
+                    self.parse_error = err.makeError(.BareCarriageReturn, self.pos, "bare carriage return not allowed");
+                    return error.ParseFailed;
+                }
+                self.advance(); // CR
+                self.advance(); // LF
+            } else if (isControlCharInMultilineString(c)) {
+                self.parse_error = err.makeError(.InvalidControlCharacter, self.pos, "control character must be escaped in multiline string");
+                return error.ParseFailed;
             } else {
                 self.advance();
             }
@@ -280,6 +324,10 @@ pub const Lexer = struct {
             }
             if (c == '\n') {
                 self.parse_error = err.makeError(.UnterminatedString, start_pos, "newline in literal string");
+                return error.ParseFailed;
+            }
+            if (isControlCharInLiteralString(c)) {
+                self.parse_error = err.makeError(.InvalidControlCharacter, self.pos, "control character not allowed in literal string");
                 return error.ParseFailed;
             }
             self.advance();
@@ -322,7 +370,20 @@ pub const Lexer = struct {
                     .pos = start_pos,
                 };
             }
-            self.advance();
+            if (c == '\r') {
+                // Check for bare CR (CR not followed by LF)
+                if (self.lookAhead(1) != '\n') {
+                    self.parse_error = err.makeError(.BareCarriageReturn, self.pos, "bare carriage return not allowed");
+                    return error.ParseFailed;
+                }
+                self.advance(); // CR
+                self.advance(); // LF
+            } else if (isControlCharInMultilineString(c)) {
+                self.parse_error = err.makeError(.InvalidControlCharacter, self.pos, "control character not allowed in multiline literal string");
+                return error.ParseFailed;
+            } else {
+                self.advance();
+            }
         }
 
         self.parse_error = err.makeError(.UnterminatedString, start_pos, "unterminated multiline literal string");
@@ -515,11 +576,19 @@ pub const Lexer = struct {
         };
     }
 
-    fn skipWhitespace(self: *Lexer) void {
+    fn skipWhitespace(self: *Lexer) !void {
         while (self.pos.byte_index < self.input.len) {
             const c = self.peek();
-            if (c == ' ' or c == '\t' or c == '\r') {
+            if (c == ' ' or c == '\t') {
                 self.advance();
+            } else if (c == '\r') {
+                // CR must be followed by LF
+                if (self.lookAhead(1) != '\n') {
+                    self.parse_error = err.makeError(.BareCarriageReturn, self.pos, "bare carriage return not allowed");
+                    return error.ParseFailed;
+                }
+                // Don't consume CR here, let newline handling deal with CR+LF
+                break;
             } else {
                 break;
             }
@@ -580,4 +649,35 @@ fn containsTimezone(text: []const u8) bool {
         }
     }
     return false;
+}
+
+/// Check if character is a control character that's not allowed.
+/// Control chars are U+0000-U+001F and U+007F (DEL).
+/// TAB (0x09) is generally allowed but context-dependent.
+fn isControlChar(c: u8) bool {
+    return (c <= 0x1F and c != '\t') or c == 0x7F;
+}
+
+/// Check if character is a control character not allowed in comments.
+/// Only TAB is allowed in comments, not other control chars including newlines.
+fn isControlCharInComment(c: u8) bool {
+    return (c <= 0x1F and c != '\t') or c == 0x7F;
+}
+
+/// Check if character is a control character not allowed in basic strings.
+/// TAB is allowed. Other control chars must be escaped.
+fn isControlCharInBasicString(c: u8) bool {
+    return (c <= 0x1F and c != '\t') or c == 0x7F;
+}
+
+/// Check if character is a control character not allowed in literal strings.
+/// TAB is allowed. Other control chars are not allowed (can't be escaped).
+fn isControlCharInLiteralString(c: u8) bool {
+    return (c <= 0x1F and c != '\t') or c == 0x7F;
+}
+
+/// Check if character is a control character not allowed in multiline strings.
+/// TAB and newlines (LF) are allowed.
+fn isControlCharInMultilineString(c: u8) bool {
+    return (c <= 0x1F and c != '\t' and c != '\n') or c == 0x7F;
 }

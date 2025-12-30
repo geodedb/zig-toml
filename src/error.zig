@@ -25,6 +25,8 @@ pub const ErrorCode = enum {
     MixedArrayTypes,
     UnterminatedString,
     InvalidKey,
+    InvalidControlCharacter,
+    BareCarriageReturn,
 };
 
 /// Detailed parse error with location information.
