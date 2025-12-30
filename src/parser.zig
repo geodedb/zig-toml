@@ -96,10 +96,18 @@ pub const Parser = struct {
                     // Array of tables [[key.path]]
                     current_table = try self.parseTableHeader(alloc, root, true);
                 },
-                .bare_key, .basic_string, .literal_string,
+                .bare_key,
+                .basic_string,
+                .literal_string,
                 // Keywords, numbers, and datetime-like tokens are valid bare keys
-                .float, .bool_true, .bool_false, .integer,
-                .datetime, .datetime_local, .date_local, .time_local,
+                .float,
+                .bool_true,
+                .bool_false,
+                .integer,
+                .datetime,
+                .datetime_local,
+                .date_local,
+                .time_local,
                 => {
                     // Key-value pair
                     try self.parseKeyValue(alloc, current_table);
@@ -360,8 +368,14 @@ pub const Parser = struct {
             .basic_string => try self.decodeBasicString(alloc, self.current.slice(self.input)),
             .literal_string => self.decodeLiteralString(self.current.slice(self.input)),
             // Keywords, numbers, and datetime-like tokens are valid bare keys
-            .float, .bool_true, .bool_false, .integer,
-            .datetime, .datetime_local, .date_local, .time_local,
+            .float,
+            .bool_true,
+            .bool_false,
+            .integer,
+            .datetime,
+            .datetime_local,
+            .date_local,
+            .time_local,
             => self.current.slice(self.input),
             else => {
                 self.parse_error = err.makeError(.InvalidKey, self.current.pos, "expected key");
@@ -735,7 +749,7 @@ pub const Parser = struct {
         return Value{ .table = .{ .entries = try entries.toOwnedSlice(alloc), .is_inline = true, .is_closed_inline = true } };
     }
 
-    fn mergeTables(alloc: Allocator, target: *Value, source: *Value) error{ParseFailed, OutOfMemory}!void {
+    fn mergeTables(alloc: Allocator, target: *Value, source: *Value) error{ ParseFailed, OutOfMemory }!void {
         // Both must be tables
         if (target.* != .table or source.* != .table) {
             return error.ParseFailed;
