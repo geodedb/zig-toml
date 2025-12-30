@@ -1,325 +1,303 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024 DevNW
 
-//! # TOML Parser for Zig
+//! # zigtoml - TOML v1.1.0 Parser for Zig
 //!
-//! A simple TOML configuration file parser with support for sections,
-//! key-value pairs, quoted strings, and comments.
+//! A fully compliant TOML parser supporting v1.1.0 (default) and v1.0.0 compatibility mode.
+//! Outputs typed value trees and can emit toml-test compatible tagged JSON.
 
 const std = @import("std");
-const mem = std.mem;
-const Allocator = mem.Allocator;
+const Allocator = std.mem.Allocator;
 
-/// Parse TOML content and return key-value pairs
-/// Keys in sections are prefixed with the section name (e.g., "server.host")
-pub fn parse(content: []const u8, allocator: Allocator) !std.StringHashMap([]const u8) {
-    var result = std.StringHashMap([]const u8).init(allocator);
-    var current_section: ?[]const u8 = null;
+// Re-export public types
+pub const error_mod = @import("error.zig");
+pub const ErrorCode = error_mod.ErrorCode;
+pub const ParseError = error_mod.ParseError;
 
-    var lines = mem.splitScalar(u8, content, '\n');
-    while (lines.next()) |line| {
-        const trimmed = mem.trim(u8, line, " \t\r");
+pub const value_mod = @import("value.zig");
+pub const Value = value_mod.Value;
+pub const ValueTag = value_mod.ValueTag;
+pub const Document = value_mod.Document;
+pub const DateTime = value_mod.DateTime;
+pub const DateTimeLocal = value_mod.DateTimeLocal;
+pub const DateLocal = value_mod.DateLocal;
+pub const TimeLocal = value_mod.TimeLocal;
 
-        // Skip empty lines and comments
-        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+pub const parser_mod = @import("parser.zig");
+pub const TomlVersion = parser_mod.TomlVersion;
+pub const ParseOptions = parser_mod.ParseOptions;
 
-        // Section header
-        if (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
-            current_section = trimmed[1 .. trimmed.len - 1];
-            continue;
+pub const json_tagged = @import("json_tagged.zig");
+
+/// Parse TOML input into a Document.
+///
+/// The Document owns all parsed data via an internal ArenaAllocator.
+/// Call `deinit()` on the returned Document to free all memory.
+///
+/// Returns error.ParseFailed on parse errors. Access detailed error
+/// information via the parser's parse_error field when using the Parser directly.
+pub fn parse(alloc: Allocator, input: []const u8, opts: ParseOptions) !Document {
+    var parser = parser_mod.Parser.init(alloc, input, opts);
+    return parser.parse() catch |e| {
+        if (parser.parse_error) |_| {
+            return error.ParseFailed;
         }
-
-        // Key = value
-        if (mem.indexOf(u8, trimmed, "=")) |eq_pos| {
-            const key = mem.trim(u8, trimmed[0..eq_pos], " \t");
-            var value = mem.trim(u8, trimmed[eq_pos + 1 ..], " \t");
-
-            // Remove quotes
-            if (value.len >= 2) {
-                if ((value[0] == '"' and value[value.len - 1] == '"') or
-                    (value[0] == '\'' and value[value.len - 1] == '\''))
-                {
-                    value = value[1 .. value.len - 1];
-                }
-            }
-
-            // Build full key with section prefix
-            const full_key = if (current_section) |section|
-                std.fmt.allocPrint(allocator, "{s}.{s}", .{ section, key }) catch key
-            else
-                key;
-
-            result.put(full_key, value) catch {};
-        }
-    }
-
-    return result;
+        return e;
+    };
 }
 
-/// Serialize key-value pairs to TOML format
-pub fn serialize(values: std.StringHashMap([]const u8), allocator: Allocator) ![]const u8 {
-    var list: std.ArrayList(u8) = .empty;
-    const w = list.writer(allocator);
+/// Parse TOML with detailed error reporting.
+/// Returns either a Document or a ParseError with location information.
+pub const ParseResult = union(enum) {
+    ok: Document,
+    err: ParseError,
+};
 
-    var iter = values.iterator();
-    while (iter.next()) |entry| {
-        try w.print("{s} = \"{s}\"\n", .{ entry.key_ptr.*, entry.value_ptr.* });
-    }
-
-    return list.toOwnedSlice(allocator);
-}
-
-/// Free a TOML result map that was allocated with parse()
-/// This properly frees keys that were allocated for section-prefixed keys
-pub fn freeResult(result: *std.StringHashMap([]const u8), allocator: Allocator) void {
-    var iter = result.iterator();
-    while (iter.next()) |entry| {
-        // Keys with "." were allocated via allocPrint
-        if (mem.indexOf(u8, entry.key_ptr.*, ".") != null) {
-            allocator.free(entry.key_ptr.*);
+pub fn parseWithError(alloc: Allocator, input: []const u8, opts: ParseOptions) ParseResult {
+    var parser = parser_mod.Parser.init(alloc, input, opts);
+    const doc = parser.parse() catch {
+        if (parser.parse_error) |pe| {
+            return .{ .err = pe };
         }
-    }
-    result.deinit();
+        return .{ .err = .{
+            .code = .UnexpectedToken,
+            .byte_index = 0,
+            .line = 1,
+            .column = 1,
+            .message = "unknown parse error",
+        } };
+    };
+    return .{ .ok = doc };
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
-
-fn freeTomlResult(result: *std.StringHashMap([]const u8)) void {
-    var iter = result.iterator();
-    while (iter.next()) |entry| {
-        // Keys with "." were allocated via allocPrint
-        if (mem.indexOf(u8, entry.key_ptr.*, ".") != null) {
-            std.testing.allocator.free(entry.key_ptr.*);
-        }
-    }
-    result.deinit();
+/// Write toml-test compatible tagged JSON.
+/// Keys are sorted lexicographically at every level for determinism.
+pub fn writeTaggedJson(doc: *const Document, writer: anytype) !void {
+    try json_tagged.writeTaggedJson(doc, writer);
 }
 
-test "toml: parse simple key-value pairs" {
-    const content =
-        \\host = "localhost"
-        \\port = 8080
+// Unit tests
+test "parse simple key-value" {
+    const input = "a = 42\n";
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
+
+    const a = doc.root.get("a") orelse unreachable;
+    try std.testing.expectEqual(@as(i64, 42), a.integer);
+}
+
+test "parse string with escapes" {
+    const input =
+        \\str = "hello\tworld\n"
     ;
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
 
-    var result = try parse(content, std.testing.allocator);
-    defer result.deinit();
-
-    try std.testing.expectEqualStrings("localhost", result.get("host").?);
-    try std.testing.expectEqualStrings("8080", result.get("port").?);
+    const str = doc.root.get("str") orelse unreachable;
+    try std.testing.expectEqualStrings("hello\tworld\n", str.string);
 }
 
-test "toml: parse with sections" {
-    const content =
+test "parse array" {
+    const input = "arr = [1, 2, 3]\n";
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
+
+    const arr = doc.root.get("arr") orelse unreachable;
+    try std.testing.expectEqual(@as(usize, 3), arr.array.items.len);
+    try std.testing.expectEqual(@as(i64, 1), arr.array.items[0].integer);
+    try std.testing.expectEqual(@as(i64, 2), arr.array.items[1].integer);
+    try std.testing.expectEqual(@as(i64, 3), arr.array.items[2].integer);
+}
+
+test "parse table" {
+    const input =
         \\[server]
         \\host = "localhost"
         \\port = 8080
+    ;
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
+
+    const server = doc.root.get("server") orelse unreachable;
+    const host = server.get("host") orelse unreachable;
+    const port = server.get("port") orelse unreachable;
+
+    try std.testing.expectEqualStrings("localhost", host.string);
+    try std.testing.expectEqual(@as(i64, 8080), port.integer);
+}
+
+test "parse inline table" {
+    const input = "point = { x = 1, y = 2 }\n";
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
+
+    const point = doc.root.get("point") orelse unreachable;
+    const x = point.get("x") orelse unreachable;
+    const y = point.get("y") orelse unreachable;
+
+    try std.testing.expectEqual(@as(i64, 1), x.integer);
+    try std.testing.expectEqual(@as(i64, 2), y.integer);
+}
+
+test "parse dotted keys" {
+    const input = "a.b.c = 1\n";
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
+
+    const path = &[_][]const u8{ "a", "b", "c" };
+    const c = doc.getPath(path) orelse unreachable;
+    try std.testing.expectEqual(@as(i64, 1), c.integer);
+}
+
+test "parse float" {
+    const input = "f = 3.14\n";
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
+
+    const f = doc.root.get("f") orelse unreachable;
+    try std.testing.expectApproxEqRel(@as(f64, 3.14), f.float, 0.001);
+}
+
+test "parse bool" {
+    const input =
+        \\t = true
+        \\f = false
+    ;
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
+
+    const t = doc.root.get("t") orelse unreachable;
+    const f = doc.root.get("f") orelse unreachable;
+
+    try std.testing.expect(t.bool);
+    try std.testing.expect(!f.bool);
+}
+
+test "parse date-time" {
+    const input = "dt = 2024-01-15T10:30:00Z\n";
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
+
+    const dt = doc.root.get("dt") orelse unreachable;
+    try std.testing.expectEqual(@as(u16, 2024), dt.datetime.year);
+    try std.testing.expectEqual(@as(u8, 1), dt.datetime.month);
+    try std.testing.expectEqual(@as(u8, 15), dt.datetime.day);
+}
+
+test "parse local time" {
+    const input = "lt = 10:30:00\n";
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
+
+    const lt = doc.root.get("lt") orelse unreachable;
+    try std.testing.expectEqual(@as(u8, 10), lt.time_local.hour);
+    try std.testing.expectEqual(@as(u8, 30), lt.time_local.minute);
+    try std.testing.expectEqual(@as(u8, 0), lt.time_local.second);
+}
+
+test "parse array of tables" {
+    const input =
+        \\[[products]]
+        \\name = "Hammer"
         \\
-        \\[database]
-        \\url = "postgres://localhost/db"
+        \\[[products]]
+        \\name = "Nail"
     ;
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
 
-    var result = try parse(content, std.testing.allocator);
-    defer freeTomlResult(&result);
+    const products = doc.root.get("products") orelse unreachable;
+    try std.testing.expectEqual(@as(usize, 2), products.array.items.len);
 
-    try std.testing.expectEqualStrings("localhost", result.get("server.host").?);
-    try std.testing.expectEqualStrings("8080", result.get("server.port").?);
-    try std.testing.expectEqualStrings("postgres://localhost/db", result.get("database.url").?);
+    const hammer = products.array.items[0].get("name") orelse unreachable;
+    const nail = products.array.items[1].get("name") orelse unreachable;
+
+    try std.testing.expectEqualStrings("Hammer", hammer.string);
+    try std.testing.expectEqualStrings("Nail", nail.string);
 }
 
-test "toml: parse double quoted strings" {
-    const content =
-        \\name = "Hello World"
-        \\path = "/usr/local/bin"
+test "invalid UTF-8 rejected" {
+    const input = "a = \"\xff\xfe\"\n";
+    const result = parseWithError(std.testing.allocator, input, .{});
+    switch (result) {
+        .ok => |*doc| {
+            var d = @constCast(doc);
+            d.deinit();
+            try std.testing.expect(false);
+        },
+        .err => |e| {
+            try std.testing.expectEqual(ErrorCode.InvalidUtf8, e.code);
+        },
+    }
+}
+
+test "hex integer" {
+    const input = "x = 0xDEADBEEF\n";
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
+
+    const x = doc.root.get("x") orelse unreachable;
+    try std.testing.expectEqual(@as(i64, 0xDEADBEEF), x.integer);
+}
+
+test "octal integer" {
+    const input = "x = 0o755\n";
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
+
+    const x = doc.root.get("x") orelse unreachable;
+    try std.testing.expectEqual(@as(i64, 0o755), x.integer);
+}
+
+test "binary integer" {
+    const input = "x = 0b11010110\n";
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
+
+    const x = doc.root.get("x") orelse unreachable;
+    try std.testing.expectEqual(@as(i64, 0b11010110), x.integer);
+}
+
+test "multiline basic string" {
+    const input =
+        \\str = """
+        \\hello
+        \\world"""
     ;
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
 
-    var result = try parse(content, std.testing.allocator);
-    defer result.deinit();
-
-    try std.testing.expectEqualStrings("Hello World", result.get("name").?);
-    try std.testing.expectEqualStrings("/usr/local/bin", result.get("path").?);
+    const str = doc.root.get("str") orelse unreachable;
+    try std.testing.expectEqualStrings("hello\nworld", str.string);
 }
 
-test "toml: parse single quoted strings" {
-    const content =
-        \\name = 'literal string'
-        \\path = 'C:\Users\test'
+test "multiline literal string" {
+    const input =
+        \\str = '''
+        \\hello
+        \\world'''
     ;
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
 
-    var result = try parse(content, std.testing.allocator);
-    defer result.deinit();
-
-    try std.testing.expectEqualStrings("literal string", result.get("name").?);
-    try std.testing.expectEqualStrings("C:\\Users\\test", result.get("path").?);
+    const str = doc.root.get("str") orelse unreachable;
+    try std.testing.expectEqualStrings("hello\nworld", str.string);
 }
 
-test "toml: parse unquoted values" {
-    const content =
-        \\port = 8080
-        \\timeout = 30
-        \\enabled = true
+test "special floats" {
+    const input =
+        \\a = inf
+        \\b = -inf
+        \\c = nan
     ;
+    var doc = try parse(std.testing.allocator, input, .{});
+    defer doc.deinit();
 
-    var result = try parse(content, std.testing.allocator);
-    defer result.deinit();
+    const a = doc.root.get("a") orelse unreachable;
+    const b = doc.root.get("b") orelse unreachable;
+    const c = doc.root.get("c") orelse unreachable;
 
-    try std.testing.expectEqualStrings("8080", result.get("port").?);
-    try std.testing.expectEqualStrings("30", result.get("timeout").?);
-    try std.testing.expectEqualStrings("true", result.get("enabled").?);
-}
-
-test "toml: skip comments" {
-    const content =
-        \\# This is a comment
-        \\host = "localhost"
-        \\# Another comment
-        \\port = 8080
-    ;
-
-    var result = try parse(content, std.testing.allocator);
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 2), result.count());
-    try std.testing.expectEqualStrings("localhost", result.get("host").?);
-    try std.testing.expectEqualStrings("8080", result.get("port").?);
-}
-
-test "toml: skip empty lines" {
-    const content =
-        \\host = "localhost"
-        \\
-        \\
-        \\port = 8080
-    ;
-
-    var result = try parse(content, std.testing.allocator);
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 2), result.count());
-}
-
-test "toml: parse multiple sections" {
-    const content =
-        \\[server]
-        \\host = "localhost"
-        \\
-        \\[database]
-        \\host = "db.example.com"
-        \\
-        \\[cache]
-        \\host = "redis.example.com"
-    ;
-
-    var result = try parse(content, std.testing.allocator);
-    defer freeTomlResult(&result);
-
-    try std.testing.expectEqualStrings("localhost", result.get("server.host").?);
-    try std.testing.expectEqualStrings("db.example.com", result.get("database.host").?);
-    try std.testing.expectEqualStrings("redis.example.com", result.get("cache.host").?);
-}
-
-test "toml: parse with whitespace around equals" {
-    const content =
-        \\host   =   "localhost"
-        \\port=8080
-        \\name = "test"
-    ;
-
-    var result = try parse(content, std.testing.allocator);
-    defer result.deinit();
-
-    try std.testing.expectEqualStrings("localhost", result.get("host").?);
-    try std.testing.expectEqualStrings("8080", result.get("port").?);
-    try std.testing.expectEqualStrings("test", result.get("name").?);
-}
-
-test "toml: empty content returns empty map" {
-    const content = "";
-
-    var result = try parse(content, std.testing.allocator);
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 0), result.count());
-}
-
-test "toml: only comments returns empty map" {
-    const content =
-        \\# Comment 1
-        \\# Comment 2
-    ;
-
-    var result = try parse(content, std.testing.allocator);
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 0), result.count());
-}
-
-test "toml: serialize simple values" {
-    var values = std.StringHashMap([]const u8).init(std.testing.allocator);
-    defer values.deinit();
-
-    try values.put("host", "localhost");
-    try values.put("port", "8080");
-
-    const output = try serialize(values, std.testing.allocator);
-    defer std.testing.allocator.free(output);
-
-    try std.testing.expect(mem.indexOf(u8, output, "host") != null);
-    try std.testing.expect(mem.indexOf(u8, output, "localhost") != null);
-    try std.testing.expect(mem.indexOf(u8, output, "port") != null);
-    try std.testing.expect(mem.indexOf(u8, output, "8080") != null);
-}
-
-test "toml: serialize empty map" {
-    var values = std.StringHashMap([]const u8).init(std.testing.allocator);
-    defer values.deinit();
-
-    const output = try serialize(values, std.testing.allocator);
-    defer std.testing.allocator.free(output);
-
-    try std.testing.expectEqual(@as(usize, 0), output.len);
-}
-
-test "toml: parse real-world config" {
-    const content =
-        \\# Application configuration
-        \\name = "myapp"
-        \\version = "1.0.0"
-        \\
-        \\[server]
-        \\host = "0.0.0.0"
-        \\port = 8080
-        \\timeout = 30
-        \\
-        \\[database]
-        \\driver = "postgres"
-        \\host = "localhost"
-        \\port = 5432
-        \\name = "mydb"
-        \\user = "admin"
-        \\
-        \\[logging]
-        \\level = "info"
-        \\format = "json"
-    ;
-
-    var result = try parse(content, std.testing.allocator);
-    defer freeTomlResult(&result);
-
-    // Top-level keys
-    try std.testing.expectEqualStrings("myapp", result.get("name").?);
-    try std.testing.expectEqualStrings("1.0.0", result.get("version").?);
-
-    // Server section
-    try std.testing.expectEqualStrings("0.0.0.0", result.get("server.host").?);
-    try std.testing.expectEqualStrings("8080", result.get("server.port").?);
-
-    // Database section
-    try std.testing.expectEqualStrings("postgres", result.get("database.driver").?);
-    try std.testing.expectEqualStrings("5432", result.get("database.port").?);
-
-    // Logging section
-    try std.testing.expectEqualStrings("info", result.get("logging.level").?);
-    try std.testing.expectEqualStrings("json", result.get("logging.format").?);
+    try std.testing.expect(std.math.isPositiveInf(a.float));
+    try std.testing.expect(std.math.isNegativeInf(b.float));
+    try std.testing.expect(std.math.isNan(c.float));
 }

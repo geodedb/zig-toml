@@ -1,16 +1,26 @@
-# zig-toml
+# zigtoml
 
-A simple TOML configuration file parser for Zig with support for sections, key-value pairs, quoted strings, and comments.
+A fully compliant TOML v1.1.0 parser for Zig 0.15.2 with v1.0.0 compatibility mode.
+
+## Supported TOML Versions
+
+- **TOML v1.1.0** (default) - Full support including:
+  - Inline tables with trailing commas and newlines
+  - Local time with omitted seconds (assumes `:00`)
+- **TOML v1.0.0** - Strict compatibility mode with v1.0 restrictions
 
 ## Features
 
-- Parse TOML configuration files into key-value pairs
-- Support for sections with dot-notation keys (e.g., `server.host`)
-- Double and single quoted string values
-- Unquoted values (numbers, booleans)
-- Comments with `#`
-- Serialize key-value pairs back to TOML format
-- Zero external dependencies
+- Full TOML v1.1.0 compliance with typed value tree output
+- Version-gated parsing (v1.0.0 / v1.1.0)
+- toml-test compatible tagged JSON emitter with deterministic sorted keys
+- UTF-8 validation (rejects invalid UTF-8)
+- All TOML types: string, integer, float, bool, datetime, date, time, array, table
+- String escapes: `\b \t \n \f \r \e \" \\ \x \u \U`
+- Numbers with underscores and bases (hex, octal, binary)
+- Configurable limits: `max_depth`, `max_bytes`
+- Detailed error diagnostics with line/column location
+- Arena-based memory management
 
 ## Installation
 
@@ -20,7 +30,7 @@ Add to your `build.zig.zon`:
 .dependencies = .{
     .toml = .{
         .url = "https://gitlab.com/devnw/zig/toml/-/archive/main/toml-main.tar.gz",
-        // .hash = "...",  // Add after first fetch
+        // .hash = "...",
     },
 },
 ```
@@ -28,14 +38,14 @@ Add to your `build.zig.zon`:
 Then in your `build.zig`:
 
 ```zig
-const toml = b.dependency("toml", .{
+const toml_dep = b.dependency("toml", .{
     .target = target,
     .optimize = optimize,
 });
-exe.root_module.addImport("toml", toml.module("toml"));
+exe.root_module.addImport("toml", toml_dep.module("toml"));
 ```
 
-## Usage
+## API Usage
 
 ### Basic Parsing
 
@@ -48,105 +58,198 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const content =
-        \\# Server configuration
-        \\name = "myapp"
-        \\version = "1.0.0"
-        \\
+    const input =
         \\[server]
         \\host = "localhost"
         \\port = 8080
         \\
         \\[database]
-        \\driver = "postgres"
-        \\host = "localhost"
-        \\port = 5432
+        \\url = "postgres://localhost/db"
     ;
 
-    var config = try toml.parse(content, allocator);
-    defer toml.freeResult(&config, allocator);
+    var doc = try toml.parse(allocator, input, .{});
+    defer doc.deinit();
 
     // Access values
-    if (config.get("name")) |name| {
-        std.debug.print("App: {s}\n", .{name});
+    if (doc.root.get("server")) |server| {
+        if (server.get("host")) |host| {
+            std.debug.print("Host: {s}\n", .{host.string});
+        }
+        if (server.get("port")) |port| {
+            std.debug.print("Port: {d}\n", .{port.integer});
+        }
     }
 
-    if (config.get("server.host")) |host| {
-        std.debug.print("Server host: {s}\n", .{host});
-    }
-
-    if (config.get("database.driver")) |driver| {
-        std.debug.print("DB driver: {s}\n", .{driver});
+    // Path-based lookup
+    const path = &[_][]const u8{ "database", "url" };
+    if (doc.getPath(path)) |url| {
+        std.debug.print("DB URL: {s}\n", .{url.string});
     }
 }
 ```
 
-### Serialize to TOML
+### Parse with Error Handling
 
 ```zig
-var values = std.StringHashMap([]const u8).init(allocator);
-defer values.deinit();
-
-try values.put("host", "localhost");
-try values.put("port", "8080");
-
-const output = try toml.serialize(values, allocator);
-defer allocator.free(output);
-
-std.debug.print("{s}\n", .{output});
-// Output:
-// host = "localhost"
-// port = "8080"
+const result = toml.parseWithError(allocator, input, .{});
+switch (result) {
+    .ok => |*doc| {
+        defer doc.deinit();
+        // Use document...
+    },
+    .err => |e| {
+        std.debug.print("Parse error at line {d}, column {d}: {s}\n", .{
+            e.line, e.column, e.message,
+        });
+    },
+}
 ```
 
-## API Reference
+### Version Selection
 
-### Functions
+```zig
+// TOML v1.1.0 (default)
+var doc = try toml.parse(allocator, input, .{ .version = .v1_1_0 });
 
-- `parse(content, allocator) !StringHashMap([]const u8)` - Parse TOML content into key-value pairs
-- `serialize(values, allocator) ![]const u8` - Serialize key-value pairs to TOML format
-- `freeResult(result, allocator)` - Free a parse result (handles section-prefixed key deallocation)
-
-### Key Format
-
-Keys in sections are automatically prefixed with the section name using dot notation:
-
-```toml
-[server]
-host = "localhost"
-port = 8080
+// TOML v1.0.0 strict mode
+var doc = try toml.parse(allocator, input, .{ .version = .v1_0_0 });
 ```
 
-Results in:
-- `server.host` = `"localhost"`
-- `server.port` = `"8080"`
+### Tagged JSON Output (toml-test format)
 
-### Supported Value Types
+```zig
+var doc = try toml.parse(allocator, input, .{});
+defer doc.deinit();
 
-All values are returned as strings. Type conversion is left to the caller:
+const stdout = std.io.getStdOut().writer();
+try toml.writeTaggedJson(&doc, stdout);
+```
 
-- Quoted strings: `name = "value"` or `name = 'value'`
-- Unquoted values: `port = 8080`, `enabled = true`
-- Comments are ignored: `# this is a comment`
+### Limits
 
-## Development
+```zig
+var doc = try toml.parse(allocator, input, .{
+    .max_depth = 64,              // Maximum nesting depth (default: 128)
+    .max_bytes = 1024 * 1024,     // Maximum input size (default: 16MB)
+});
+```
+
+## CLI Usage
+
+### toml-test-decoder
+
+A CLI binary for use with [toml-test](https://github.com/toml-lang/toml-test):
 
 ```bash
 # Build
-make build
+zig build
 
-# Run tests
-make test
+# Run decoder
+echo 'a = 42' | ./zig-out/bin/toml-test-decoder
+# Output: {"a":{"type":"integer","value":"42"}}
 
-# Format code
-make fmt
-
-# Check for errors
-make check
-
-# Full CI pipeline
-make ci
+# Use with toml-test
+toml-test ./zig-out/bin/toml-test-decoder
 ```
+
+- Reads TOML from stdin
+- On success: prints tagged JSON to stdout, exits 0
+- On failure: prints one-line diagnostic to stderr, exits 1
+
+## Public Types
+
+```zig
+pub const TomlVersion = enum { v1_0_0, v1_1_0 };
+
+pub const ParseOptions = struct {
+    version: TomlVersion = .v1_1_0,
+    max_depth: u16 = 128,
+    max_bytes: usize = 16 * 1024 * 1024,
+};
+
+pub const ErrorCode = enum {
+    InvalidUtf8,
+    UnexpectedToken,
+    InvalidEscape,
+    InvalidUnicodeScalar,
+    DuplicateKey,
+    KeyRedefinesNonTable,
+    TableRedefined,
+    ArrayOfTablesConflict,
+    InlineTableNewlineNotAllowed,
+    InlineTableTrailingCommaNotAllowed,
+    LocalTimeSecondsOmittedNotAllowed,
+    LimitExceeded,
+    // ...
+};
+
+pub const ParseError = struct {
+    code: ErrorCode,
+    byte_index: usize,
+    line: u32,      // 1-based
+    column: u32,    // 1-based (bytes, not graphemes)
+    message: []const u8,
+};
+
+pub const ValueTag = enum {
+    table, array, string, integer, float, bool,
+    datetime, datetime_local, date_local, time_local,
+};
+
+pub const Value = union(ValueTag) { /* ... */ };
+
+pub const Document = struct {
+    pub fn deinit(self: *Document) void;
+    pub fn getPath(self: *const Document, path: []const []const u8) ?*const Value;
+};
+
+pub fn parse(alloc: Allocator, input: []const u8, opts: ParseOptions) !Document;
+pub fn parseWithError(alloc: Allocator, input: []const u8, opts: ParseOptions) ParseResult;
+pub fn writeTaggedJson(doc: *const Document, writer: anytype) !void;
+```
+
+## Running Tests
+
+```bash
+# Verify Zig version
+zig version  # must be 0.15.2
+
+# Run all tests
+zig build test
+
+# Build CLI only
+zig build
+```
+
+## File Structure
+
+```
+/zigtoml
+  build.zig
+  LICENSE
+  README.md
+  src/
+    toml.zig           # Public API
+    parser.zig         # TOML parser
+    lexer.zig          # Tokenizer
+    value.zig          # Value types and Document
+    error.zig          # Error types
+    json_tagged.zig    # Tagged JSON emitter
+    bin/
+      toml_test_decoder.zig  # CLI binary
+  tests/
+    accept.zig         # Acceptance tests
+```
+
+## Design Rationale
+
+- **Arena allocator**: Document owns all memory via ArenaAllocator; single `deinit()` frees everything
+- **Version gating**: TomlVersion enum enables strict v1.0 or permissive v1.1 parsing at parse time
+- **Deterministic JSON**: Keys sorted lexicographically (byte order) at every level for reproducible output
+- **Typed errors**: ErrorCode enum + ParseError struct with exact byte/line/column for diagnostics
+- **No external dependencies**: Zig stdlib only; works on POSIX and Windows
+- **Security first**: UTF-8 validation, bounds checks, configurable depth/size limits, no panics on malformed input
+- **Zero-copy where possible**: String slices reference arena-allocated copies; path lookup without allocation
 
 ## License
 
