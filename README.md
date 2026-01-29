@@ -251,6 +251,49 @@ zig build
 - **Security first**: UTF-8 validation, bounds checks, configurable depth/size limits, no panics on malformed input
 - **Zero-copy where possible**: String slices reference arena-allocated copies; path lookup without allocation
 
+## Roadmap
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) for the full development roadmap.
+
+### Upcoming Milestones
+
+| Milestone | Focus | Key Issues |
+|-----------|-------|------------|
+| [v1.0.0](https://gitlab.com/devnw/zig/toml/-/milestones/1) | Stable Release | [#1](https://gitlab.com/devnw/zig/toml/-/issues/1) API docs, [#2](https://gitlab.com/devnw/zig/toml/-/issues/2) Fuzz testing, [#5](https://gitlab.com/devnw/zig/toml/-/issues/5) toml-test |
+| [v1.1.0](https://gitlab.com/devnw/zig/toml/-/milestones/2) | Encoder Support | [#6](https://gitlab.com/devnw/zig/toml/-/issues/6) TOML encoder, [#7](https://gitlab.com/devnw/zig/toml/-/issues/7) Encoder CLI |
+| [v1.2.0](https://gitlab.com/devnw/zig/toml/-/milestones/3) | Enhanced API | [#9](https://gitlab.com/devnw/zig/toml/-/issues/9) Mutable access, [#10](https://gitlab.com/devnw/zig/toml/-/issues/10) Iterators |
+| [v2.0.0](https://gitlab.com/devnw/zig/toml/-/milestones/4) | Streaming Parser | [#14](https://gitlab.com/devnw/zig/toml/-/issues/14) Streaming support |
+
+### Current Gaps
+
+The following features are planned but not yet implemented:
+
+- **TOML Encoding** ([#6](https://gitlab.com/devnw/zig/toml/-/issues/6)) - Serialize Zig values to TOML format
+- **Streaming Parser** ([#14](https://gitlab.com/devnw/zig/toml/-/issues/14)) - Parse large documents without loading into memory
+- **Schema Validation** ([#13](https://gitlab.com/devnw/zig/toml/-/issues/13)) - Validate documents against expected structure
+- **Mutable API** ([#9](https://gitlab.com/devnw/zig/toml/-/issues/9)) - Modify parsed documents in place
+
+## Contributing
+
+Contributions are welcome! See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for guidelines.
+
+Quick start:
+```bash
+# Clone and test
+git clone https://gitlab.com/devnw/zig/toml.git
+cd toml
+zig build test
+
+# Check formatting
+zig fmt --check src/ build.zig
+```
+
+## Documentation
+
+- [API Reference](docs/API.md) - Detailed API documentation
+- [Development Roadmap](docs/ROADMAP.md) - Planned features and milestones
+- [Contributing Guide](docs/CONTRIBUTING.md) - How to contribute
+
 ## License
 
 MIT License - see LICENSE file for details.
