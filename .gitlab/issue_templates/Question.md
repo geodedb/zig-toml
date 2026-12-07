@@ -13,7 +13,7 @@
 ```
 
 ## Environment
-- **Zig Version**: 
-- **Library Version/Commit**: 
+- **Zig Version**:
+- **Library Version/Commit**:
 
 /label ~question

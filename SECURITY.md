@@ -44,4 +44,3 @@ This project implements the following security measures:
 ## Security Updates
 
 Security updates will be released as patch versions. Subscribe to releases to be notified.
-
